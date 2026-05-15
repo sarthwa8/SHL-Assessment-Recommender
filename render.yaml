@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: shl-recommender
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false          # set this manually in the Render dashboard
+      - key: GROQ_API_KEY
+        sync: false          # optional — only needed when LLM_PROVIDER=groq
+      - key: LLM_PROVIDER
+        value: gemini        # change to "groq" for Groq backend
+    healthCheckPath: /health
