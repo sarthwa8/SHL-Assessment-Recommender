@@ -10,3 +10,4 @@ build/
 .pytest_cache/
 CLAUDE_CODE_CONTEXT.md
 sample_conversations.zip
+models/

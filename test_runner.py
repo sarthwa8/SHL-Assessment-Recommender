@@ -6,6 +6,8 @@ Runs all 10 sample conversations turn-by-turn and reports:
   - URL validity       (every recommendation URL exists in the catalog)
   - Behavior probes   (clarify, refine, compare, refuse, EOC)
   - Recall@10         (how many expected assessments appear in the final shortlist)
+  - Retrieval hit-rate (how many expected items appear in TF-IDF top-25 candidates)
+  - Compare groundedness (whether comparison replies are grounded in catalog descriptions)
 
 Run with:
     python test_runner.py                  # tests all 10 conversations
@@ -27,7 +29,15 @@ CONV_DIR = Path(__file__).parent / "GenAI_SampleConversations"
 # ── catalog URL set for validation ────────────────────────────────────────────
 
 import catalog as _cat
+from agent import _multi_query_retrieve
+
 VALID_URLS: set[str] = _cat.get_valid_urls()
+_CATALOG_ITEMS: list = _cat.get_catalog()
+# Build name→description lookup once (lowercased for case-insensitive matching)
+_NAME_TO_DESC: dict[str, str] = {
+    item["name"].lower(): item.get("description", "").lower()
+    for item in _CATALOG_ITEMS
+}
 
 
 # ── markdown parser ────────────────────────────────────────────────────────────
@@ -145,6 +155,74 @@ def recall_at_10(returned_urls: list[str], expected_urls: set[str]) -> float:
     return hits / len(expected_urls)
 
 
+# ── retrieval hit-rate ────────────────────────────────────────────────────────
+
+def retrieval_hit_rate(query: str, expected_urls: set[str], top_k: int = 25) -> float:
+    """
+    Fraction of expected URLs that appear in the top-k retrieved candidates.
+    Uses the same multi-query retrieval the agent uses, bypassing the LLM.
+    A low number here means even a perfect LLM couldn't recall those items.
+    """
+    if not expected_urls:
+        return 1.0
+    candidates = _multi_query_retrieve(query, top_k=top_k)
+    candidate_urls = {item["link"] for item in candidates}
+    hits = len(candidate_urls & expected_urls)
+    return hits / len(expected_urls)
+
+
+# ── compare-turn detection & groundedness ─────────────────────────────────────
+
+_COMPARE_PATTERN = re.compile(
+    r"\b(compare|comparison|differ(ence|ent)?|vs\.?|versus|"
+    r"better|prefer|which (one|is)|how do .{1,30} compare|"
+    r"what.s the difference|tell me (more |the difference)about)\b",
+    re.IGNORECASE,
+)
+
+_CONTENT_WORD = re.compile(r"\b[a-z]{4,}\b")
+
+
+def is_compare_turn(user_msg: str) -> bool:
+    return bool(_COMPARE_PATTERN.search(user_msg))
+
+
+def check_groundedness(reply: str) -> dict:
+    """
+    For a comparison reply, verify it is grounded in the catalog.
+
+    Strategy:
+    1. Find catalog item names mentioned verbatim in the reply (case-insensitive).
+    2. For each named item, check how many content words (4+ chars) from the reply
+       also appear in that item's catalog description.
+    3. Flag as grounded if at least one named item has ≥3 overlapping content words.
+
+    Returns {"grounded": bool|None, "named_items": [str], "detail": str}
+    None means no catalog items were named — can't verify either way.
+    """
+    reply_lower = reply.lower()
+    reply_words = set(_CONTENT_WORD.findall(reply_lower))
+
+    named_items = [name for name in _NAME_TO_DESC if name in reply_lower]
+
+    if not named_items:
+        return {"grounded": None, "named_items": [], "detail": "no catalog items named in reply"}
+
+    grounded_items = []
+    for name in named_items:
+        desc_words = set(_CONTENT_WORD.findall(_NAME_TO_DESC[name]))
+        overlap = reply_words & desc_words
+        if len(overlap) >= 3:
+            grounded_items.append(name)
+
+    grounded = len(grounded_items) > 0
+    detail = (
+        f"{len(grounded_items)}/{len(named_items)} named items verified "
+        f"({'✓' if grounded else '✗ unverifiable'})"
+    )
+    return {"grounded": grounded, "named_items": named_items, "detail": detail}
+
+
 # ── run one conversation ───────────────────────────────────────────────────────
 
 SECTION = "─" * 70
@@ -172,6 +250,7 @@ def run_conversation(conv: dict, verbose: bool = False) -> dict:
     final_recs: list[dict] = []
     final_eoc: bool = False
     turn_count = 0
+    compare_groundedness_results: list[dict] = []
     probes: dict[str, bool | None] = {
         "no_recs_on_vague_turn1": None,   # None = not applicable
         "eoc_reached": False,
@@ -207,6 +286,12 @@ def run_conversation(conv: dict, verbose: bool = False) -> dict:
         # ── url validity ─────────────────────────────────────────────────────
         bad_urls = check_urls(data)
         all_bad_urls.extend(bad_urls)
+
+        # ── compare groundedness ──────────────────────────────────────────────
+        if is_compare_turn(user_msg):
+            g = check_groundedness(data["reply"])
+            g["turn"] = i + 1
+            compare_groundedness_results.append(g)
 
         # ── behaviour probes ─────────────────────────────────────────────────
         if i == 0 and not data["recommendations"]:
@@ -247,6 +332,10 @@ def run_conversation(conv: dict, verbose: bool = False) -> dict:
     final_urls = [r["url"] for r in final_recs]
     r10 = recall_at_10(final_urls, expected_urls)
 
+    # ── retrieval hit-rate ────────────────────────────────────────────────────
+    full_query = " ".join(m["content"] for m in history if m["role"] == "user")
+    ret_hit = retrieval_hit_rate(full_query, expected_urls, top_k=25)
+
     # ── summary ──────────────────────────────────────────────────────────────
     print(f"\n  {'─'*68}")
     print(f"  RESULTS for {cid}:")
@@ -255,11 +344,16 @@ def run_conversation(conv: dict, verbose: bool = False) -> dict:
     print(f"    Turn count     : {turn_count}  {'✓' if turn_count <= 8 else '✗ (exceeded 8)'}")
     print(f"    EOC reached    : {'✓' if probes['eoc_reached'] else '✗ (never ended)'}")
     print(f"    Recall@10      : {r10:.2f}  ({int(r10*len(expected_urls))}/{len(expected_urls)} expected found)")
+    print(f"    Retrieval hit  : {ret_hit:.2f}  ({int(ret_hit*len(expected_urls))}/{len(expected_urls)} in top-25 candidates)")
     if expected_names:
         found = {n for n in expected_names if any(n in r["name"] or r["name"] in n for r in final_recs)}
         missing = set(expected_names) - found
         if missing:
             print(f"    Missing from shortlist: {list(missing)}")
+    if compare_groundedness_results:
+        for g in compare_groundedness_results:
+            flag = "✓" if g["grounded"] else ("?" if g["grounded"] is None else "✗")
+            print(f"    Compare turn {g['turn']} groundedness: {flag}  {g['detail']}")
     avg_lat = sum(latencies)/len(latencies) if latencies else 0
     print(f"    Avg latency    : {avg_lat:.1f}s per turn")
 
@@ -270,8 +364,10 @@ def run_conversation(conv: dict, verbose: bool = False) -> dict:
         "turns": turn_count,
         "eoc": probes["eoc_reached"],
         "recall_10": r10,
+        "retrieval_hit": ret_hit,
         "expected_count": len(expected_urls),
         "avg_latency": avg_lat,
+        "compare_groundedness": compare_groundedness_results,
     }
 
 
@@ -318,8 +414,16 @@ def main():
         total_bad_url = sum(len(r["bad_urls"]) for r in results)
         recalls = [r["recall_10"] for r in results if r["expected_count"] > 0]
         mean_recall = sum(recalls) / len(recalls) if recalls else 0.0
+        ret_hits = [r["retrieval_hit"] for r in results if r["expected_count"] > 0]
+        mean_ret_hit = sum(ret_hits) / len(ret_hits) if ret_hits else 0.0
         eoc_count = sum(1 for r in results if r["eoc"])
         over_cap = [r["id"] for r in results if r["turns"] > 8]
+
+        # Groundedness: aggregate across all compare turns
+        all_compare = [g for r in results for g in r.get("compare_groundedness", [])]
+        grounded_count = sum(1 for g in all_compare if g["grounded"] is True)
+        unverifiable = sum(1 for g in all_compare if g["grounded"] is None)
+        ungrounded = sum(1 for g in all_compare if g["grounded"] is False)
 
         print(f"  Conversations run   : {len(results)}")
         print(f"  Schema errors total : {total_schema}  {'✓' if not total_schema else '✗'}")
@@ -327,11 +431,16 @@ def main():
         print(f"  EOC reached         : {eoc_count}/{len(results)}")
         print(f"  Turn cap violations : {over_cap if over_cap else 'none ✓'}")
         print(f"  Mean Recall@10      : {mean_recall:.2f}")
+        print(f"  Mean Retrieval Hit  : {mean_ret_hit:.2f}  (expected items in top-25 candidates)")
+        if all_compare:
+            print(f"  Compare turns       : {len(all_compare)} total — "
+                  f"{grounded_count} grounded ✓  {unverifiable} unverifiable ?  {ungrounded} ungrounded ✗")
         print()
-        print(f"  Per-conversation Recall@10:")
+        print(f"  Per-conversation Recall@10 vs Retrieval Hit:")
         for r in results:
             bar = "█" * int(r["recall_10"] * 10)
-            print(f"    {r['id']:4s}  {bar:<10}  {r['recall_10']:.2f}")
+            ret_bar = "░" * int(r["retrieval_hit"] * 10)
+            print(f"    {r['id']:4s}  R@10={r['recall_10']:.2f} {bar:<10}  Ret={r['retrieval_hit']:.2f} {ret_bar:<10}")
 
 
 if __name__ == "__main__":

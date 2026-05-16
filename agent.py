@@ -11,6 +11,7 @@ process_chat() is the only public entry point.
 import json
 import logging
 import os
+import re
 import time
 from typing import List
 
@@ -150,6 +151,48 @@ def _validate_recommendations(recs: list, valid_urls: set) -> list:
 
 
 # ---------------------------------------------------------------------------
+# Multi-query retrieval
+# ---------------------------------------------------------------------------
+
+# Technical skill keywords to detect for per-skill retrieval
+_SKILL_PATTERN = re.compile(
+    r'\b(java|python|sql|javascript|typescript|react|angular|spring|aws|docker|'
+    r'kubernetes|node|nodejs|go|golang|rust|c\+\+|c#|\.net|php|ruby|swift|'
+    r'kafka|spark|hadoop|excel|word|powerpoint|hipaa|salesforce|sap|'
+    r'networking|linux|git|rest|graphql|microservices|devops|terraform|'
+    r'machine learning|ml|data science|analytics|tableau|power bi)\b',
+    re.IGNORECASE,
+)
+
+
+def _multi_query_retrieve(query: str, top_k: int = 25) -> list:
+    """
+    Run TF-IDF retrieval for the full query plus each detected skill term.
+    Merge and deduplicate by URL, preserving insertion order (full query first).
+    Ensures multi-skill JDs surface a relevant test for each technology.
+    """
+    seen_urls: set = set()
+    fused: list = []
+
+    def _add(items: list) -> None:
+        for item in items:
+            if item["link"] not in seen_urls:
+                seen_urls.add(item["link"])
+                fused.append(item)
+
+    # Full combined query — broadest signal, goes first
+    _add(cat.retrieve(query, top_k=top_k // 2))
+
+    # Per-skill queries for detected technologies
+    skills = list(dict.fromkeys(m.group() for m in _SKILL_PATTERN.finditer(query)))
+    per_skill_k = max(3, top_k // max(len(skills), 1))
+    for skill in skills[:8]:  # cap at 8 skills to avoid token bloat
+        _add(cat.retrieve(skill, top_k=per_skill_k))
+
+    return fused[:top_k]
+
+
+# ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
 
@@ -171,7 +214,10 @@ def process_chat(messages: List[Message]) -> ChatResponse:
     user_turns = [m.content for m in messages if m.role == "user"]
     query = " ".join(user_turns)
 
-    retrieved = cat.retrieve(query, top_k=20)
+    # Multi-query retrieval: run one query per detected skill/technology term
+    # plus the full combined query, then merge. This prevents long multi-skill
+    # JDs from diluting TF-IDF scores for individual technologies.
+    retrieved = _multi_query_retrieve(query, top_k=25)
     context_injection = cat.format_retrieved_items(retrieved)
 
     valid_urls = cat.get_valid_urls()
